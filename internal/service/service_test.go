@@ -159,3 +159,34 @@ func TestStocktakeFlow(t *testing.T) {
 		t.Fatal("want error for missing item asset")
 	}
 }
+
+func TestCategoryDeletionPreservesReferencedHierarchy(t *testing.T) {
+	s := newTestService()
+	parent, _ := s.CreateCategory(model.Category{Name: "办公设备", Code: "office"})
+	child, _ := s.CreateCategory(model.Category{Name: "会议设备", Code: "meeting", ParentID: parent.ID})
+	asset, _ := s.CreateAsset(model.Asset{Name: "会议电视", Code: "tv-01", CategoryID: parent.ID, Price: 880000})
+
+	deleteErr := s.DeleteCategory(parent.ID)
+	if deleteErr == nil {
+		t.Error("referenced parent category deletion unexpectedly succeeded")
+	}
+	storedParent, parentErr := s.GetCategory(parent.ID)
+	if parentErr != nil || storedParent.ID != parent.ID {
+		t.Errorf("parent category disappeared: category=%+v err=%v", storedParent, parentErr)
+	}
+	storedChild, childErr := s.GetCategory(child.ID)
+	if childErr != nil || storedChild.ParentID != parent.ID {
+		t.Errorf("child hierarchy changed: category=%+v err=%v", storedChild, childErr)
+	}
+	storedAsset, assetErr := s.GetAsset(asset.ID)
+	if assetErr != nil || storedAsset.CategoryID != parent.ID {
+		t.Errorf("asset reference changed: asset=%+v err=%v", storedAsset, assetErr)
+	}
+	overview, err := s.Overview()
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	if len(overview.CategoryStats) != 1 || overview.CategoryStats[0].CategoryName != "办公设备" {
+		t.Errorf("overview lost referenced category name: %+v", overview.CategoryStats)
+	}
+}
