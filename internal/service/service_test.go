@@ -159,3 +159,34 @@ func TestStocktakeFlow(t *testing.T) {
 		t.Fatal("want error for missing item asset")
 	}
 }
+
+func TestAssetDeletionKeepsHistoricalReferencesValid(t *testing.T) {
+	s := newTestService()
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "手持终端", Code: "terminal-01", CategoryID: cat.ID, Price: 410000})
+	alloc, _ := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: "许文", AllocDate: "2026-08-19"})
+	returned, err := s.ReturnAllocation(alloc.ID, "2026-08-21", model.ConditionGood, "项目归还")
+	if err != nil {
+		t.Fatalf("return asset: %v", err)
+	}
+
+	deleteErr := s.DeleteAsset(asset.ID)
+	if deleteErr == nil {
+		t.Error("asset with history was deleted")
+	}
+	stored, getErr := s.GetAsset(asset.ID)
+	if getErr != nil || stored.Status != model.AssetIdle {
+		t.Errorf("historical asset missing or changed: asset=%+v err=%v", stored, getErr)
+	}
+	record, recordErr := s.GetReturnRecord(returned.ID)
+	if recordErr != nil || record.AssetID != asset.ID {
+		t.Errorf("return history lost asset reference: record=%+v err=%v", record, recordErr)
+	}
+	overview, err := s.Overview()
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	if overview.AssetCount != 1 || overview.AssetTotal != 410000 {
+		t.Errorf("overview dropped historical asset: count=%d total=%d", overview.AssetCount, overview.AssetTotal)
+	}
+}
