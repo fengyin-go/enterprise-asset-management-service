@@ -1,7 +1,9 @@
 package store
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"assetmgmt/internal/model"
 )
@@ -85,6 +87,48 @@ func TestAllocationStore(t *testing.T) {
 	}
 	if err := s.DeleteAllocation("al1"); err != nil {
 		t.Fatalf("delete: %v", err)
+	}
+}
+
+// TestTransitionAllocationAtomicity 验证「读-检-写」原子性：并发迁移同一领用单状态时，
+// 只有一个请求成功，其余拿到 ErrConcurrentUpdate，杜绝并发归还写入两条记录。
+func TestTransitionAllocationAtomicity(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateAllocation(testAllocation("al1", "a1"))
+	now := time.Now()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	// 用栅栏把两个 goroutine 同时放行，制造最大并发竞态。
+	start := make(chan struct{})
+	for i := range errs {
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = s.TransitionAllocation("al1", model.AllocAllocated, model.AllocReturned, now)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	ok, conflict := 0, 0
+	for _, err := range errs {
+		switch err {
+		case nil:
+			ok++
+		case ErrConcurrentUpdate:
+			conflict++
+		default:
+			t.Fatalf("unexpected err: %v", err)
+		}
+	}
+	if ok != 1 || conflict != 1 {
+		t.Fatalf("want exactly one success and one conflict, got ok=%d conflict=%d", ok, conflict)
+	}
+	got, _ := s.GetAllocation("al1")
+	if got.Status != model.AllocReturned {
+		t.Fatalf("status = %s, want returned", got.Status)
 	}
 }
 
