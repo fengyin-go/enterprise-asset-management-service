@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sync"
 	"testing"
 
 	"assetmgmt/internal/config"
@@ -13,6 +14,35 @@ func newTestService() *Service {
 	cfg := &config.Config{MaxPageSize: 100}
 	log := logger.NewLevel(logger.LevelError)
 	return New(store.NewMemoryStore(), log, cfg)
+}
+
+type returnBarrierStore struct {
+	store.Store
+	mu      sync.Mutex
+	enabled bool
+	arrived int
+	release chan struct{}
+}
+
+func (s *returnBarrierStore) GetAllocation(id string) (*model.Allocation, error) {
+	allocation, err := s.Store.GetAllocation(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if !s.enabled {
+		s.mu.Unlock()
+		return allocation, nil
+	}
+	release := s.release
+	s.arrived++
+	if s.arrived == 2 {
+		s.enabled = false
+		close(release)
+	}
+	s.mu.Unlock()
+	<-release
+	return allocation, nil
 }
 
 func TestCreateAssetRequiresCategory(t *testing.T) {
@@ -157,5 +187,46 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestConcurrentReturnCommitsOnlyOnce(t *testing.T) {
+	base := store.NewMemoryStore()
+	barrier := &returnBarrierStore{Store: base, release: make(chan struct{})}
+	s := New(barrier, logger.NewLevel(logger.LevelError), &config.Config{MaxPageSize: 100})
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "录音笔", Code: "recorder-01", CategoryID: cat.ID, Price: 90000})
+	alloc, _ := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: "顾明", AllocDate: "2026-08-20"})
+	barrier.enabled = true
+
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.ReturnAllocation(alloc.ID, "2026-08-21", model.ConditionGood, "正常归还")
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		}
+	}
+	returns, total, err := s.ListReturnRecords(model.ReturnFilter{AllocationID: alloc.ID}, 1, 10)
+	if err != nil {
+		t.Fatalf("list returns: %v", err)
+	}
+	if successes != 1 || total != 1 || len(returns) != 1 {
+		t.Fatalf("return committed more than once: successes=%d total=%d", successes, total)
+	}
+	storedAlloc, _ := s.GetAllocation(alloc.ID)
+	storedAsset, _ := s.GetAsset(asset.ID)
+	if storedAlloc.Status != model.AllocReturned || storedAsset.Status != model.AssetIdle {
+		t.Fatalf("final states allocation=%s asset=%s", storedAlloc.Status, storedAsset.Status)
 	}
 }
