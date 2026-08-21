@@ -15,6 +15,18 @@ func newTestService() *Service {
 	return New(store.NewMemoryStore(), log, cfg)
 }
 
+type allocationUpdateFailureStore struct {
+	store.Store
+	fail bool
+}
+
+func (s *allocationUpdateFailureStore) UpdateAllocation(a *model.Allocation) error {
+	if s.fail {
+		return store.ErrConflict
+	}
+	return s.Store.UpdateAllocation(a)
+}
+
 func TestCreateAssetRequiresCategory(t *testing.T) {
 	s := newTestService()
 	_, err := s.CreateAsset(model.Asset{Name: "笔记本", Code: "nb-01", CategoryID: "missing", Price: 100})
@@ -157,5 +169,34 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestReturnFailureLeavesNoPartialState(t *testing.T) {
+	base := store.NewMemoryStore()
+	fault := &allocationUpdateFailureStore{Store: base}
+	s := New(fault, logger.NewLevel(logger.LevelError), &config.Config{MaxPageSize: 100})
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "摄像机", Code: "camera-01", CategoryID: cat.ID, Price: 580000})
+	alloc, _ := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: "陈晨", AllocDate: "2026-08-21"})
+
+	fault.fail = true
+	if _, err := s.ReturnAllocation(alloc.ID, "2026-08-21", model.ConditionGood, "正常归还"); err == nil {
+		t.Fatal("want allocation update failure")
+	}
+	returns, total, err := s.ListReturnRecords(model.ReturnFilter{AllocationID: alloc.ID}, 1, 10)
+	if err != nil {
+		t.Fatalf("list return records: %v", err)
+	}
+	if total != 0 || len(returns) != 0 {
+		t.Fatalf("failed return left a return record: total=%d records=%+v", total, returns)
+	}
+	storedAlloc, _ := s.GetAllocation(alloc.ID)
+	if storedAlloc.Status != model.AllocAllocated {
+		t.Fatalf("failed return changed allocation status: %s", storedAlloc.Status)
+	}
+	storedAsset, _ := s.GetAsset(asset.ID)
+	if storedAsset.Status != model.AssetInUse {
+		t.Fatalf("failed return changed asset status: %s", storedAsset.Status)
 	}
 }
