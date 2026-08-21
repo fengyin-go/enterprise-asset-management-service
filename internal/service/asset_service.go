@@ -107,6 +107,25 @@ func (s *Service) DeleteAsset(id string) error {
 	if asset.Status == model.AssetInUse {
 		return model.NewValidationError("status", "资产领用中，无法删除")
 	}
+	// 历史账保留：被领用、归还或盘点记录引用的资产硬删除后会留下断链引用，
+	// 详情查询失败、概览统计少算，因此禁止删除。
+	for _, a := range s.store.ListAllocations() {
+		if a.AssetID == id {
+			return model.NewValidationError("asset_id", "资产存在领用记录，无法删除")
+		}
+	}
+	for _, r := range s.store.ListReturnRecords() {
+		if r.AssetID == id {
+			return model.NewValidationError("asset_id", "资产存在归还记录，无法删除")
+		}
+	}
+	for _, st := range s.store.ListStocktakes() {
+		for _, it := range st.Items {
+			if it.AssetID == id {
+				return model.NewValidationError("asset_id", "资产存在盘点记录，无法删除")
+			}
+		}
+	}
 	return s.store.DeleteAsset(id)
 }
 

@@ -160,6 +160,56 @@ func TestStocktakeFlow(t *testing.T) {
 	}
 }
 
+// TestAssetDeletionBlockedByOrphanedReturn 覆盖领用单已删除、归还记录仍引用资产
+// 的边界：此时 ListAllocations 守卫不再命中，需由 ListReturnRecords 守卫兜底。
+func TestAssetDeletionBlockedByOrphanedReturn(t *testing.T) {
+	s := newTestService()
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "手持终端", Code: "terminal-02", CategoryID: cat.ID, Price: 410000})
+	alloc, _ := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: "许文", AllocDate: "2026-08-19"})
+	returned, err := s.ReturnAllocation(alloc.ID, "2026-08-21", model.ConditionGood, "项目归还")
+	if err != nil {
+		t.Fatalf("return asset: %v", err)
+	}
+	// 清除领用单引用，仅保留归还记录指向该资产。
+	_ = s.store.DeleteAllocation(alloc.ID)
+
+	if err := s.DeleteAsset(asset.ID); err == nil {
+		t.Fatal("asset with orphaned return record was deleted")
+	}
+	if record, err := s.GetReturnRecord(returned.ID); err != nil || record.AssetID != asset.ID {
+		t.Errorf("return history lost asset reference: record=%+v err=%v", record, err)
+	}
+	ov, _ := s.Overview()
+	if ov.AssetCount != 1 || ov.AssetTotal != 410000 {
+		t.Errorf("overview dropped historical asset: count=%d total=%d", ov.AssetCount, ov.AssetTotal)
+	}
+}
+
+// TestAssetDeletionBlockedByStocktake 覆盖资产仅被盘点明细引用时不可删除。
+func TestAssetDeletionBlockedByStocktake(t *testing.T) {
+	s := newTestService()
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "手持终端", Code: "terminal-03", CategoryID: cat.ID, Price: 410000})
+	if _, err := s.CreateStocktake(model.Stocktake{
+		Name: "季度盘点", Date: "2026-08-21",
+		Items: []model.StocktakeItem{{AssetID: asset.ID, ActualCount: 1, Status: model.ItemMatched}},
+	}); err != nil {
+		t.Fatalf("create stocktake: %v", err)
+	}
+
+	if err := s.DeleteAsset(asset.ID); err == nil {
+		t.Fatal("asset referenced by stocktake was deleted")
+	}
+	if stored, err := s.GetAsset(asset.ID); err != nil || stored.Status != model.AssetIdle {
+		t.Errorf("historical asset missing or changed: asset=%+v err=%v", stored, err)
+	}
+	ov, _ := s.Overview()
+	if ov.AssetCount != 1 || ov.AssetTotal != 410000 {
+		t.Errorf("overview dropped historical asset: count=%d total=%d", ov.AssetCount, ov.AssetTotal)
+	}
+}
+
 func TestAssetDeletionKeepsHistoricalReferencesValid(t *testing.T) {
 	s := newTestService()
 	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
