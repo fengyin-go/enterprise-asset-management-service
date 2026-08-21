@@ -84,19 +84,21 @@ func (s *Service) UpdateAsset(id string, input model.Asset) (*model.Asset, error
 		}
 		return nil, err
 	}
-	exist.Name = input.Name
-	exist.Code = input.Code
-	exist.CategoryID = input.CategoryID
-	exist.Price = input.Price
-	exist.PurchaseDate = input.PurchaseDate
-	exist.Location = input.Location
-	exist.Description = input.Description
-	exist.Status = input.Status
-	exist.UpdatedAt = time.Now()
-	if err := s.store.UpdateAsset(exist); err != nil {
+	// 先组装待写入状态，等 store 校验通过后再落库，避免失败请求污染账面数据。
+	updated := *exist
+	updated.Name = input.Name
+	updated.Code = input.Code
+	updated.CategoryID = input.CategoryID
+	updated.Price = input.Price
+	updated.PurchaseDate = input.PurchaseDate
+	updated.Location = input.Location
+	updated.Description = input.Description
+	updated.Status = input.Status
+	updated.UpdatedAt = time.Now()
+	if err := s.store.UpdateAsset(&updated); err != nil {
 		return nil, err
 	}
-	return exist, nil
+	return &updated, nil
 }
 
 func (s *Service) DeleteAsset(id string) error {

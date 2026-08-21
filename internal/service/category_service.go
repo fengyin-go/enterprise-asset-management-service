@@ -63,15 +63,17 @@ func (s *Service) UpdateCategory(id string, input model.Category) (*model.Catego
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	exist.Name = input.Name
-	exist.Code = input.Code
-	exist.ParentID = input.ParentID
-	exist.Status = input.Status
-	exist.UpdatedAt = time.Now()
-	if err := s.store.UpdateCategory(exist); err != nil {
+	// 先组装待写入状态，等 store 校验通过后再落库，避免失败请求污染账面数据。
+	updated := *exist
+	updated.Name = input.Name
+	updated.Code = input.Code
+	updated.ParentID = input.ParentID
+	updated.Status = input.Status
+	updated.UpdatedAt = time.Now()
+	if err := s.store.UpdateCategory(&updated); err != nil {
 		return nil, err
 	}
-	return exist, nil
+	return &updated, nil
 }
 
 func (s *Service) DeleteCategory(id string) error {

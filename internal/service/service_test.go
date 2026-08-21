@@ -160,6 +160,33 @@ func TestStocktakeFlow(t *testing.T) {
 	}
 }
 
+func TestRejectedAssetUpdateLeavesNoSideEffects(t *testing.T) {
+	s := newTestService()
+	cat, _ := s.CreateCategory(model.Category{Name: "办公设备", Code: "office"})
+	pc, _ := s.CreateAsset(model.Asset{Name: "办公电脑", Code: "pc-01", CategoryID: cat.ID, Price: 620000})
+	_, _ = s.CreateAsset(model.Asset{Name: "投影仪", Code: "pj-01", CategoryID: cat.ID, Price: 300000})
+
+	// 用 pc-01 的请求体改成 pj-01（已存在的编码），应冲突且不污染账面。
+	_, updateErr := s.UpdateAsset(pc.ID, model.Asset{Name: "临时资产", Code: "pj-01", CategoryID: cat.ID, Price: 1})
+	if updateErr == nil {
+		t.Fatal("want duplicate asset code conflict")
+	}
+	stored, err := s.GetAsset(pc.ID)
+	if err != nil {
+		t.Fatalf("get asset after rejected update: %v", err)
+	}
+	if stored.Name != "办公电脑" || stored.Code != "pc-01" || stored.Price != 620000 {
+		t.Errorf("rejected update changed asset: %+v", stored)
+	}
+	overview, err := s.Overview()
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	if overview.AssetTotal != 920000 {
+		t.Errorf("rejected update polluted overview total: %d", overview.AssetTotal)
+	}
+}
+
 func TestRejectedCategoryUpdateLeavesNoSideEffects(t *testing.T) {
 	s := newTestService()
 	office, _ := s.CreateCategory(model.Category{Name: "办公设备", Code: "office"})
