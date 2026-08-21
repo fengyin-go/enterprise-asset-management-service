@@ -31,6 +31,9 @@ type Store interface {
 	GetAllocation(id string) (*model.Allocation, error)
 	ListAllocations() []*model.Allocation
 	UpdateAllocation(a *model.Allocation) error
+	// UpdateAllocationIfCurrent 仅当领用单当前状态与 expectedStatus 一致时才写入更新，
+	// 否则返回 ErrConflict。整个「比较并替换」在锁内完成，用于消除并发状态流转的竞态。
+	UpdateAllocationIfCurrent(a *model.Allocation, expectedStatus string) error
 	DeleteAllocation(id string) error
 
 	CreateReturnRecord(r *model.ReturnRecord) error

@@ -77,10 +77,15 @@ func (s *Service) MarkAllocationOverdue(allocationID string) (*model.Allocation,
 	if !model.CanTransitionAllocation(alloc.Status, model.AllocOverdue) {
 		return nil, model.NewValidationError("status", "当前状态不可标记逾期")
 	}
-	alloc.Status = model.AllocOverdue
-	alloc.UpdatedAt = time.Now()
-	if err := s.store.UpdateAllocation(alloc); err != nil {
+	// 以读取时的快照状态为期望值做条件提交：若在读取与提交之间归还操作已先行落库，
+	// 领用单状态已变为 returned，期望值失配，本次逾期提交失败而非覆盖已完成的归还。
+	expected := alloc.Status
+	now := time.Now()
+	updated := *alloc
+	updated.Status = model.AllocOverdue
+	updated.UpdatedAt = now
+	if err := s.store.UpdateAllocationIfCurrent(&updated, expected); err != nil {
 		return nil, err
 	}
-	return alloc, nil
+	return &updated, nil
 }
