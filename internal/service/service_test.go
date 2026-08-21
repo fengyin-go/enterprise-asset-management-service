@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sync"
 	"testing"
 
 	"assetmgmt/internal/config"
@@ -13,6 +14,54 @@ func newTestService() *Service {
 	cfg := &config.Config{MaxPageSize: 100}
 	log := logger.NewLevel(logger.LevelError)
 	return New(store.NewMemoryStore(), log, cfg)
+}
+
+type allocationTransitionStore interface {
+	UpdateAllocationIfCurrent(a *model.Allocation, expectedStatus string) error
+}
+
+type overdueReturnRaceStore struct {
+	store.Store
+	overdueReady chan struct{}
+	returnedDone chan struct{}
+	overdueOnce  sync.Once
+	returnedOnce sync.Once
+}
+
+type returnedTransitionFailureStore struct{ store.Store }
+
+func (s *returnedTransitionFailureStore) UpdateAllocationIfCurrent(a *model.Allocation, expectedStatus string) error {
+	if a.Status == model.AllocReturned {
+		return store.ErrConflict
+	}
+	return s.Store.(allocationTransitionStore).UpdateAllocationIfCurrent(a, expectedStatus)
+}
+
+func (s *overdueReturnRaceStore) waitAndUpdate(a *model.Allocation, update func(*model.Allocation) error) error {
+	snapshot := *a
+	switch snapshot.Status {
+	case model.AllocOverdue:
+		s.overdueOnce.Do(func() { close(s.overdueReady) })
+		<-s.returnedDone
+		return update(&snapshot)
+	case model.AllocReturned:
+		<-s.overdueReady
+		err := update(&snapshot)
+		s.returnedOnce.Do(func() { close(s.returnedDone) })
+		return err
+	default:
+		return update(&snapshot)
+	}
+}
+
+func (s *overdueReturnRaceStore) UpdateAllocation(a *model.Allocation) error {
+	return s.waitAndUpdate(a, s.Store.UpdateAllocation)
+}
+
+func (s *overdueReturnRaceStore) UpdateAllocationIfCurrent(a *model.Allocation, expectedStatus string) error {
+	return s.waitAndUpdate(a, func(snapshot *model.Allocation) error {
+		return s.Store.(allocationTransitionStore).UpdateAllocationIfCurrent(snapshot, expectedStatus)
+	})
 }
 
 func TestCreateAssetRequiresCategory(t *testing.T) {
@@ -157,5 +206,53 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestReturnWinsAgainstStaleOverdueTransition(t *testing.T) {
+	base := store.NewMemoryStore()
+	raceStore := &overdueReturnRaceStore{Store: base, overdueReady: make(chan struct{}), returnedDone: make(chan struct{})}
+	s := New(raceStore, logger.NewLevel(logger.LevelError), &config.Config{MaxPageSize: 100})
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "借用相机", Code: "camera-02", CategoryID: cat.ID, Price: 730000})
+	alloc, _ := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: "方宁", Department: "市场部", AllocDate: "2026-08-18"})
+
+	var overdueErr, returnErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); _, overdueErr = s.MarkAllocationOverdue(alloc.ID) }()
+	<-raceStore.overdueReady
+	wg.Add(1)
+	go func() { defer wg.Done(); _, returnErr = s.ReturnAllocation(alloc.ID, "2026-08-21", model.ConditionGood, "按时交回") }()
+	wg.Wait()
+	if returnErr != nil {
+		t.Fatalf("return should commit: %v", returnErr)
+	}
+	if overdueErr == nil {
+		t.Error("stale overdue transition unexpectedly succeeded")
+	}
+	storedAlloc, _ := s.GetAllocation(alloc.ID)
+	storedAsset, _ := s.GetAsset(asset.ID)
+	returns, total, _ := s.ListReturnRecords(model.ReturnFilter{AllocationID: alloc.ID}, 1, 10)
+	if storedAlloc.Status != model.AllocReturned || storedAsset.Status != model.AssetIdle || total != 1 || len(returns) != 1 {
+		t.Errorf("inconsistent final state allocation=%s asset=%s returns=%d", storedAlloc.Status, storedAsset.Status, total)
+	}
+	overview, _ := s.Overview()
+	if overview.Allocation.Overdue != 0 || overview.Allocation.Returned != 1 {
+		t.Errorf("overview kept stale overdue state: %+v", overview.Allocation)
+	}
+
+	failureBase := store.NewMemoryStore()
+	failureStore := &returnedTransitionFailureStore{Store: failureBase}
+	failureSvc := New(failureStore, logger.NewLevel(logger.LevelError), &config.Config{MaxPageSize: 100})
+	failureCat, _ := failureSvc.CreateCategory(model.Category{Name: "备用设备", Code: "backup"})
+	failureAsset, _ := failureSvc.CreateAsset(model.Asset{Name: "备用相机", Code: "camera-03", CategoryID: failureCat.ID, Price: 500000})
+	failureAlloc, _ := failureSvc.CreateAllocation(model.Allocation{AssetID: failureAsset.ID, UserName: "周琪", AllocDate: "2026-08-18"})
+	if _, err := failureSvc.ReturnAllocation(failureAlloc.ID, "2026-08-21", model.ConditionGood, "交回"); err == nil {
+		t.Error("want conditional return conflict")
+	}
+	failureReturns, failureTotal, _ := failureSvc.ListReturnRecords(model.ReturnFilter{AllocationID: failureAlloc.ID}, 1, 10)
+	if failureTotal != 0 || len(failureReturns) != 0 {
+		t.Errorf("failed return left ghost record: total=%d", failureTotal)
 	}
 }
