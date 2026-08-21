@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sync"
 	"testing"
 
 	"assetmgmt/internal/config"
@@ -157,5 +158,71 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestAssetReadResultsDoNotPolluteStoredState(t *testing.T) {
+	s := newTestService()
+	cat, err := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	if err != nil {
+		t.Fatalf("create category: %v", err)
+	}
+	created, err := s.CreateAsset(model.Asset{
+		Name: "会议室投影仪", Code: "projector-01", CategoryID: cat.ID,
+		Price: 320000, Location: "三楼会议室",
+	})
+	if err != nil {
+		t.Fatalf("create asset: %v", err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			created.Price = int64(i + 1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			_, _ = s.Overview()
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	created.Name = "临时名称"
+	created.Price = 1
+	first, err := s.GetAsset(created.ID)
+	if err != nil {
+		t.Fatalf("get after changing create result: %v", err)
+	}
+	if first.Name != "会议室投影仪" || first.Price != 320000 {
+		t.Fatalf("create result polluted stored asset: %+v", first)
+	}
+
+	first.Location = "仓库"
+	second, err := s.GetAsset(created.ID)
+	if err != nil {
+		t.Fatalf("get after changing detail result: %v", err)
+	}
+	if second.Location != "三楼会议室" {
+		t.Fatalf("detail result polluted later request: location=%q", second.Location)
+	}
+
+	listed, total, err := s.ListAssets(model.AssetFilter{}, 1, 10)
+	if err != nil || total != 1 {
+		t.Fatalf("list assets: total=%d err=%v", total, err)
+	}
+	listed[0].Price = 9
+	overview, err := s.Overview()
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	if overview.AssetTotal != 320000 {
+		t.Fatalf("list result polluted overview total: %d", overview.AssetTotal)
 	}
 }
