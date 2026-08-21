@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sync"
 	"testing"
 
 	"assetmgmt/internal/config"
@@ -157,5 +158,73 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestStocktakeItemsRemainIsolatedAcrossRequests(t *testing.T) {
+	s := newTestService()
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "显示器", Code: "display-01", CategoryID: cat.ID, Price: 150000})
+	items := []model.StocktakeItem{{AssetID: asset.ID, ActualCount: 1, Status: model.ItemMatched}}
+	created, err := s.CreateStocktake(model.Stocktake{Name: "季度盘点", Date: "2026-08-21", Items: items})
+	if err != nil {
+		t.Fatalf("create stocktake: %v", err)
+	}
+	start1 := make(chan struct{})
+	var wg1 sync.WaitGroup
+	wg1.Add(2)
+	go func() {
+		defer wg1.Done()
+		<-start1
+		for i := 0; i < 1000; i++ {
+			items[0].ActualCount = i + 1
+		}
+	}()
+	go func() {
+		defer wg1.Done()
+		<-start1
+		for i := 0; i < 1000; i++ {
+			current, _ := s.GetStocktake(created.ID)
+			_ = current.Items[0].ActualCount
+		}
+	}()
+	close(start1)
+	wg1.Wait()
+
+	items[0].Status = model.ItemMissing
+	created.Items[0].ActualCount = 9
+	detail, err := s.GetStocktake(created.ID)
+	if err != nil {
+		t.Fatalf("get stocktake: %v", err)
+	}
+	if detail.Items[0].Status != model.ItemMatched || detail.Items[0].ActualCount != 1 {
+		t.Fatalf("request items polluted stored stocktake: %+v", detail.Items[0])
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			detail.Items[0].ActualCount = i
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			_, _, _ = s.ListStocktakes(1, 10)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	listed, total, err := s.ListStocktakes(1, 10)
+	if err != nil || total != 1 {
+		t.Fatalf("list stocktakes: total=%d err=%v", total, err)
+	}
+	if listed[0].Items[0].ActualCount != 1 || listed[0].Items[0].Status != model.ItemMatched {
+		t.Fatalf("detail result polluted later list: %+v", listed[0].Items[0])
 	}
 }
