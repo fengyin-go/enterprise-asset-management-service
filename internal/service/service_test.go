@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sync"
 	"testing"
 
 	"assetmgmt/internal/config"
@@ -13,6 +14,35 @@ func newTestService() *Service {
 	cfg := &config.Config{MaxPageSize: 100}
 	log := logger.NewLevel(logger.LevelError)
 	return New(store.NewMemoryStore(), log, cfg)
+}
+
+type allocationBarrierStore struct {
+	store.Store
+	mu      sync.Mutex
+	enabled bool
+	arrived int
+	release chan struct{}
+}
+
+func (s *allocationBarrierStore) GetAsset(id string) (*model.Asset, error) {
+	asset, err := s.Store.GetAsset(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if !s.enabled {
+		s.mu.Unlock()
+		return asset, nil
+	}
+	release := s.release
+	s.arrived++
+	if s.arrived == 2 {
+		s.enabled = false
+		close(release)
+	}
+	s.mu.Unlock()
+	<-release
+	return asset, nil
 }
 
 func TestCreateAssetRequiresCategory(t *testing.T) {
@@ -157,5 +187,44 @@ func TestStocktakeFlow(t *testing.T) {
 	if _, err := s.CreateStocktake(model.Stocktake{Name: "x", Date: "2026-08-18",
 		Items: []model.StocktakeItem{{AssetID: "missing", ActualCount: 1}}}); err == nil {
 		t.Fatal("want error for missing item asset")
+	}
+}
+
+func TestTwoAllocationRequestsReserveAssetOnce(t *testing.T) {
+	base := store.NewMemoryStore()
+	barrier := &allocationBarrierStore{Store: base, release: make(chan struct{})}
+	s := New(barrier, logger.NewLevel(logger.LevelError), &config.Config{MaxPageSize: 100})
+	cat, _ := s.CreateCategory(model.Category{Name: "设备", Code: "devices"})
+	asset, _ := s.CreateAsset(model.Asset{Name: "巡检平板", Code: "tablet-01", CategoryID: cat.ID, Price: 260000})
+	barrier.enabled = true
+
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, user := range []string{"林一", "周二"} {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			_, err := s.CreateAllocation(model.Allocation{AssetID: asset.ID, UserName: name, AllocDate: "2026-08-21"})
+			results <- err
+		}(user)
+	}
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		}
+	}
+	allocations, total, err := s.ListAllocations(model.AllocationFilter{AssetID: asset.ID}, 1, 10)
+	if err != nil {
+		t.Fatalf("list allocations: %v", err)
+	}
+	if successes != 1 || total != 1 || len(allocations) != 1 {
+		t.Fatalf("asset reserved more than once: successes=%d total=%d", successes, total)
+	}
+	storedAsset, _ := s.GetAsset(asset.ID)
+	if storedAsset.Status != model.AssetInUse {
+		t.Fatalf("asset status=%s, want in_use", storedAsset.Status)
 	}
 }
