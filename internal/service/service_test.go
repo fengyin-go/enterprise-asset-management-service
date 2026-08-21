@@ -159,3 +159,33 @@ func TestStocktakeFlow(t *testing.T) {
 		t.Fatal("want error for missing item asset")
 	}
 }
+
+func TestRejectedCategoryUpdateLeavesNoSideEffects(t *testing.T) {
+	s := newTestService()
+	office, _ := s.CreateCategory(model.Category{Name: "办公设备", Code: "office"})
+	_, _ = s.CreateCategory(model.Category{Name: "会议设备", Code: "meeting"})
+	_, _ = s.CreateAsset(model.Asset{Name: "办公电脑", Code: "pc-01", CategoryID: office.ID, Price: 620000})
+
+	_, updateErr := s.UpdateCategory(office.ID, model.Category{Name: "临时分类", Code: "meeting"})
+	if updateErr == nil {
+		t.Error("want duplicate category code conflict")
+	}
+	stored, err := s.GetCategory(office.ID)
+	if err != nil {
+		t.Fatalf("get category after rejected update: %v", err)
+	}
+	if stored.Name != "办公设备" || stored.Code != "office" {
+		t.Errorf("rejected update changed category: %+v", stored)
+	}
+	overview, err := s.Overview()
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	if len(overview.CategoryStats) != 1 || overview.CategoryStats[0].CategoryName != "办公设备" {
+		t.Errorf("rejected update polluted overview: %+v", overview.CategoryStats)
+	}
+	updated, err := s.UpdateCategory(office.ID, model.Category{Name: "办公器材", Code: "office"})
+	if err != nil || updated.Name != "办公器材" {
+		t.Fatalf("valid retry failed: category=%+v err=%v", updated, err)
+	}
+}
